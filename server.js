@@ -71,10 +71,6 @@ function readJsonBody(req) {
     });
 
     req.on("error", reject);
-
-    // req.on("aborted", () => {
-    //   reject(new HttpError(400, "Bad Request", "Request aborted by client"));
-    // });
   });
 }
 
@@ -97,7 +93,7 @@ function validateEvent(input) {
   ) {
     errors.push({
       field: "date",
-      message: "must be a valid date in YYYY-MM-DD format",
+      message: "date is required and must be a valid date in YYYY-MM-DD format",
     });
   }
   if (
@@ -171,9 +167,7 @@ function getEvent(res, id) {
 }
 
 async function createEvent(req, res) {
-  console.log("createEvent called");
   const input = await readJsonBody(req);
-  console.log("input: ", input);
   const errors = validateEvent(input);
   if (errors.length > 0) {
     throw new HttpError(
@@ -185,9 +179,7 @@ async function createEvent(req, res) {
   }
 
   const event = buildEvent(nextId++, input);
-  if (input.capacity !== undefined) {
-    event.capacity = input.capacity;
-  }
+
   events.set(event.id, event);
   sendJson(res, 201, event, { Location: `/events/${event.id}` });
 }
@@ -204,17 +196,49 @@ async function replaceEvent(req, res, id) {
   }
   const input = await readJsonBody(req);
   const errors = validateEvent(input);
-  console.log("errors: ", errors);
   if (errors.length > 0) {
     throw new HttpError(
       422,
       "Unprocessable Content",
       "The event has invalid fields",
-      ...errors,
+      { errors },
     );
   }
 
   const event = buildEvent(id, input);
+  events.set(id, event);
+  sendJson(res, 200, event);
+}
+
+async function updateEvent(req, res, id) {
+  const existing = events.get(id);
+  if (!existing)
+    throw new HttpError(404, "Not Found", `Event with ID ${id} not found`);
+
+  const input = await readJsonBody(req);
+  if (typeof input !== "object" || input === null || Array.isArray(input)) {
+    throw new HttpError(
+      422,
+      "Unprocessable Content",
+      "Body must be a JSON object",
+    );
+  }
+
+  const { id: _id, ...current } = existing; // the id is never part of the merge
+  const merged = { ...current, ...input }; // unknown keys from the input stay in, so validation sees them
+  if (merged.capacity === null) delete merged.capacity; // null means "remove"
+
+  const errors = validateEvent(merged); // validate FIRST
+  if (errors.length > 0) {
+    throw new HttpError(
+      422,
+      "Unprocessable Content",
+      "The event has invalid fields",
+      { errors },
+    );
+  }
+
+  const event = buildEvent(id, merged); // build only once the data is known to be valid
   events.set(id, event);
   sendJson(res, 200, event);
 }
@@ -229,7 +253,6 @@ function deleteEvent(res, id) {
 
 async function route(req, res) {
   const url = new URL(req.url, `http://${req.headers.host}`);
-  console.log("url: ", url);
 
   const parts = url.pathname.split("/").filter(Boolean);
 
@@ -251,8 +274,9 @@ async function route(req, res) {
   if (req.method === "GET") return getEvent(res, id);
   if (req.method === "PUT") return replaceEvent(req, res, id);
   if (req.method === "DELETE") return deleteEvent(res, id);
+  if (req.method === "PATCH") return updateEvent(req, res, id);
 
-  return methodNotAllowed(res, ["GET", "PUT", "DELETE"]);
+  return methodNotAllowed(res, ["GET", "PUT", "DELETE", "PATCH"]);
 }
 
 const server = http.createServer(async (req, res) => {
@@ -261,7 +285,9 @@ const server = http.createServer(async (req, res) => {
   } catch (err) {
     if (err instanceof HttpError) {
       if (err.status === 413) res.setHeader("Connection", "close");
-      return sendError(res, err.status, err.title, err.message, {...err.extra});
+      return sendError(res, err.status, err.title, err.message, {
+        ...err.extra,
+      });
     }
     console.error(err);
     sendError(
