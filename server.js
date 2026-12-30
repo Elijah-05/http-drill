@@ -1,12 +1,43 @@
 import http from "node:http";
+import { createHash } from "node:crypto";
 
 const MAX_BODY = 1024 * 1024; // 1 MB
+const ALLOWED_ORIGINS = new Set(['http://localhost:5174']);
+const CORS_METHODS = 'GET, POST, PUT, PATCH, DELETE';
+const CORS_HEADERS = 'Content-Type, If-Match, If-None-Match, Idempotency-Key';
 let nextId = 3;
 
 const events = new Map([
   [1, { id: 1, name: "Event 1", date: "2024-06-01" }],
   [2, { id: 2, name: "አዲስ አበባ", date: "2024-06-15" }],
 ]);
+
+
+// Runs on EVERY request, so successes and errors both carry the headers
+function applyCors(req, res) {
+  res.setHeader('Vary', 'Origin'); // the response depends on the Origin header
+  const origin = req.headers.origin;
+  if (origin && ALLOWED_ORIGINS.has(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Expose-Headers', 'ETag, Location');
+    return true;
+  }
+  return false;
+}
+
+function handlePreflight(req, res, originAllowed) {
+  if (!originAllowed) {
+    // No CORS headers means the browser blocks it. The server doesn't need to refuse.
+    res.writeHead(204);
+    return res.end();
+  }
+  res.writeHead(204, {
+    'Access-Control-Allow-Methods': CORS_METHODS,
+    'Access-Control-Allow-Headers': CORS_HEADERS,
+    'Access-Control-Max-Age': '600', // the browser can skip the preflight for 10 minutes
+  });
+  res.end();
+}
 
 class HttpError extends Error {
   constructor(status, title, detail, extra = {}) {
@@ -118,6 +149,73 @@ function validateEvent(input) {
   return errors;
 }
 
+function etagFor(body) {
+  return `"${createHash("sha256").update(body).digest("base64url")}"`;
+}
+
+// Does the client already hold this version?
+function ifNoneMatchHits(header, etag) {
+  if (!header) return false;
+  if (header.trim() === "*") return true;
+  return header
+    .split(",")
+    .map((tag) => tag.trim().replace(/^W\//, ""))
+    .includes(etag);
+}
+
+function ifMatchHits(header, etag) {
+  if (!header) return true;
+  if (header.trim() === "*") return true;
+  return header
+    .split(",")
+    .map((tag) => tag.trim().replace(/^W\//, ""))
+    .includes(etag);
+}
+
+function sendJsonCached(req, res, data) {
+  const body = JSON.stringify(data);
+  const etag = etagFor(body);
+  const headers = { ETag: etag, "Cache-Control": "no-cache" };
+
+  const ifNoneMatch = ifNoneMatchHits(req.headers["if-none-match"], etag);
+  if (ifNoneMatch) {
+    res.writeHead(304, headers);
+    return res.end();
+  }
+
+  res.writeHead(200, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(body),
+    ...headers,
+  });
+  res.end(body);
+}
+
+// Adds the ETag but never answers 304. Use it for responses to writes.
+function sendJsonWithEtag(res, status, data, headers = {}) {
+  const body = JSON.stringify(data);
+  sendJson(res, status, data, { ETag: etagFor(body), 'Cache-Control': 'no-cache', ...headers });
+}
+
+function checkIfMatch(req, res, existing, { required = false } = {}) {
+  const header = req.headers['if-match'];
+  const current = etagFor(JSON.stringify(existing));
+
+  if (!header) {
+    if (required) {
+      throw new HttpError(428, 'Precondition Required', 'Send If-Match with the ETag you last fetched');
+    }
+    return;
+  }
+  if (header.trim() === '*') return; // "any version": the event exists, so OK
+
+  const tags = header.split(',').map((t) => t.trim()); // strong comparison: no W/ stripping
+  if (!tags.includes(current)) {
+    res.setHeader('ETag', current); // tell the client which version is current now
+    throw new HttpError(412, 'Precondition Failed', 'The event was changed by someone else. Fetch it again.');
+  }
+}
+
 function sendJson(res, status, data, headers = {}) {
   const body = JSON.stringify(data);
   res.writeHead(status, {
@@ -142,7 +240,7 @@ function methodNotAllowed(res, allowed) {
   res.end();
 }
 
-function listEvents(res, url) {
+function listEvents(req, res, url) {
   const raw = url.searchParams.get("limit");
   let limit;
   if (raw !== null) {
@@ -156,14 +254,14 @@ function listEvents(res, url) {
       );
     }
   }
-  sendJson(res, 200, [...events.values()].slice(0, limit));
+  sendJsonCached(req, res, [...events.values()].slice(0, limit));
 }
 
-function getEvent(res, id) {
+function getEvent(req, res, id) {
   const event = events.get(id);
   if (!event)
     throw new HttpError(404, "Not Found", `Event with ID ${id} not found`);
-  sendJson(res, 200, event);
+  sendJsonCached(req, res, event);
 }
 
 async function createEvent(req, res) {
@@ -205,9 +303,10 @@ async function replaceEvent(req, res, id) {
     );
   }
 
+  checkIfMatch(req, res, events.get(id))
   const event = buildEvent(id, input);
   events.set(id, event);
-  sendJson(res, 200, event);
+  sendJsonWithEtag(res, 200, event);
 }
 
 async function updateEvent(req, res, id) {
@@ -238,9 +337,11 @@ async function updateEvent(req, res, id) {
     );
   }
 
+  checkIfMatch(req, res, existing, { required: true })
+
   const event = buildEvent(id, merged); // build only once the data is known to be valid
   events.set(id, event);
-  sendJson(res, 200, event);
+  sendJsonWithEtag(res, 200, event);
 }
 
 function deleteEvent(res, id) {
@@ -261,7 +362,7 @@ async function route(req, res) {
   }
 
   if (parts.length === 1) {
-    if (req.method === "GET") return listEvents(res, url);
+    if (req.method === "GET") return listEvents(req, res, url);
     if (req.method === "POST") return createEvent(req, res);
     return methodNotAllowed(res, ["GET", "POST"]);
   }
@@ -271,7 +372,7 @@ async function route(req, res) {
     throw new HttpError(404, "Not Found", `Event ${parts[1]} does not exist`);
   }
 
-  if (req.method === "GET") return getEvent(res, id);
+  if (req.method === "GET") return getEvent(req, res, id);
   if (req.method === "PUT") return replaceEvent(req, res, id);
   if (req.method === "DELETE") return deleteEvent(res, id);
   if (req.method === "PATCH") return updateEvent(req, res, id);
@@ -280,6 +381,14 @@ async function route(req, res) {
 }
 
 const server = http.createServer(async (req, res) => {
+  // const originAllowed = applyCors(req, res);
+
+  // console.log("OriginAllowed: ", originAllowed, "Req: ", req.method, req.headers['access-control-request-method'])
+
+  // if(req.method === 'OPTIONS' && req.headers['access-control-request-method']) {
+  //   return handlePreflight(req, res, originAllowed)
+  // }
+
   try {
     await route(req, res);
   } catch (err) {
@@ -289,7 +398,6 @@ const server = http.createServer(async (req, res) => {
         ...err.extra,
       });
     }
-    console.error(err);
     sendError(
       res,
       500,
